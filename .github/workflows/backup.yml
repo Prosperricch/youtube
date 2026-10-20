@@ -3,21 +3,25 @@ name: daily-backup
 on:
   schedule:
     - cron: "15 0 * * *"   # 00:15 UTC = 1:15 AM Lagos
-  workflow_dispatch:        # lets you run it by hand
+  workflow_dispatch:
 
 jobs:
-  backup:
+  trigger:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install -r requirements.txt
-      - run: python backup.py
-        env:
-          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
-          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
-          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
-          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
+      - name: Wake Render
+        run: >
+          curl -s -o /dev/null --retry 8 --retry-delay 15
+          --retry-all-errors --max-time 90
+          https://youtube-4cw2.onrender.com/check
+
+      - name: Run backup on Render
+        run: |
+          code=$(curl -s -o out.txt -w "%{http_code}" -X POST \
+            --max-time 1500 \
+            -H "X-API-Key: ${{ secrets.API_KEY }}" \
+            https://youtube-4cw2.onrender.com/run)
+          echo "HTTP $code"
+          head -c 500 out.txt; echo
+          [ "$code" = "200" ] || [ "$code" = "202" ]
