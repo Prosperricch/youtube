@@ -32,7 +32,7 @@ ROOT_FOLDER_ID = os.environ["GOOGLE_DRIVE_FOLDER_ID"]
 
 # Used only the first time, when channels.json doesn't exist yet.
 # After that, edit channels.json in your Drive folder instead.
-DEFAULT_CHANNELS = {"channels": ["@coastalawakening", "@masterngta", "@yahya_cars", "@asgamer_", "@epix.gaming_"]}
+DEFAULT_CHANNELS = {"channels": ["@epix.gaming_"]}
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 YT_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
