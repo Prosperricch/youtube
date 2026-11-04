@@ -11,6 +11,7 @@ import yt_dlp
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import (
     MediaFileUpload,
     MediaIoBaseDownload,
@@ -32,7 +33,8 @@ ROOT_FOLDER_ID = os.environ["GOOGLE_DRIVE_FOLDER_ID"]
 
 # Used only the first time, when channels.json doesn't exist yet.
 # After that, edit channels.json in your Drive folder instead.
-DEFAULT_CHANNELS = {"channels": ["@epix.gaming_"]}
+# Only list accounts that you own.
+DEFAULT_CHANNELS = {"channels": ["@prosper.ricch"]}
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 YT_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
@@ -44,8 +46,9 @@ YOUTUBE_PRIVACY = "public"  # "public", "unlisted" or "private"
 
 DEFAULT_STATE = {
     "next_channel_index": 0,
-    "processed": {},
-    "youtube": {},
+    "processed": {},    # account -> newest video ID backed up to Drive
+    "youtube": {},      # TikTok video ID -> YouTube video ID
+    "drive_files": {},  # TikTok video ID -> Drive file + caption info
 }
 
 logging.basicConfig(
@@ -55,6 +58,10 @@ logging.basicConfig(
 
 drive = None
 youtube = None
+
+
+class QuotaReached(Exception):
+    """YouTube's daily upload limit has been reached."""
 
 
 # ==========================================================
@@ -118,6 +125,18 @@ def download_json(file_id):
 
     buffer.seek(0)
     return json.loads(buffer.read().decode("utf-8"))
+
+
+def download_drive_file(file_id, dest_path):
+    """Download any file from Google Drive to a local path."""
+    request = drive.files().get_media(fileId=file_id)
+    with open(dest_path, "wb") as f:
+        downloader = MediaIoBaseDownload(
+            f, request, chunksize=8 * 1024 * 1024
+        )
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
 
 
 def upload_json(name, data, parent_id, existing_id=None):
@@ -223,7 +242,12 @@ def load_state():
     state.setdefault("next_channel_index", 0)
     state.setdefault("processed", {})
     state.setdefault("youtube", {})
+    state.setdefault("drive_files", {})
     return state, file_id
+
+
+def save_state(state, state_file_id):
+    upload_json(STATE_FILE, state, ROOT_FOLDER_ID, state_file_id)
 
 
 # ==========================================================
@@ -238,7 +262,7 @@ def get_latest_video(username):
         "quiet": True,
         "no_warnings": True,
         "extract_flat": True,
-        "playlist_items": "1",
+        "playlist_items": "1-10",
         "skip_download": True,
         "ignoreerrors": True,
     }
@@ -254,7 +278,17 @@ def get_latest_video(username):
         entries = [entry for entry in entries if entry]
         if not entries:
             raise RuntimeError(f"No accessible videos found for {username}")
-        video = entries[0]
+
+        # TikTok video IDs grow over time, so the highest ID is the newest
+        # video. Pinned posts sit at the top of a profile but are older,
+        # so choosing by ID skips them.
+        def id_number(entry):
+            try:
+                return int(entry.get("id") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        video = max(entries, key=id_number)
     else:
         video = info
 
@@ -379,21 +413,28 @@ def upload_to_youtube(path, title, description, privacy=YOUTUBE_PRIVACY):
         part="snippet,status", body=body, media_body=media
     )
 
-    response = None
-    while response is None:
-        _, response = request.next_chunk()
+    try:
+        response = None
+        while response is None:
+            _, response = request.next_chunk()
+        return response["id"]
+    except HttpError as e:
+        if e.resp.status == 403 and (
+            b"quotaExceeded" in e.content
+            or b"uploadLimitExceeded" in e.content
+        ):
+            raise QuotaReached() from e
+        raise
 
-    return response["id"]
 
-
-def build_youtube_text(info, username, video_url, number):
+def build_youtube_text(info, username, video_url):
     """Make the YouTube title and description from the TikTok info."""
     caption = (info.get("description") or info.get("title") or "").strip()
 
     if caption:
         title = caption.splitlines()[0]
     else:
-        title = f"{username} #{number}"
+        title = f"{username} video"
 
     description = (
         f"{caption}\n\n"
@@ -405,7 +446,78 @@ def build_youtube_text(info, username, video_url, number):
 
 
 # ==========================================================
-# DAILY BACKUP
+# PROCESS ONE ACCOUNT
+# ==========================================================
+
+def process_account(username, state, state_file_id):
+    """Check one account. Returns "posted" or "uptodate".
+
+    "posted" means a video was posted to YouTube (either a brand new
+    video, or a backed-up video whose YouTube post had failed earlier).
+    """
+    key = username.lower()
+
+    video_id, video_url = get_latest_video(username)
+    logging.info("%s: newest video ID is %s", username, video_id)
+
+    backed_up = state["processed"].get(key) == video_id
+    on_youtube = video_id in state["youtube"]
+
+    if backed_up and on_youtube:
+        logging.info("%s: already backed up and posted. Nothing to do.",
+                     username)
+        return "uptodate"
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        if backed_up:
+            # In Drive but never posted to YouTube: retry the YouTube post.
+            logging.info("%s: backed up but not on YouTube. Retrying.",
+                         username)
+            record = state["drive_files"].get(video_id)
+
+            if record:
+                path = Path(temp_dir) / f"{video_id}.mp4"
+                download_drive_file(record["file_id"], str(path))
+                title = record["title"]
+                description = record["description"]
+            else:
+                # Older backups have no Drive record, so fetch it again.
+                path, info = download_video(video_url, temp_dir)
+                title, description = build_youtube_text(
+                    info, username, video_url
+                )
+        else:
+            # New video: back it up to Drive first.
+            logging.info("%s: new video found. Backing up.", username)
+            folder_id = get_or_create_folder(
+                username.lstrip("@"), ROOT_FOLDER_ID
+            )
+            path, info = download_video(video_url, temp_dir)
+            number = next_video_number(folder_id)
+            result = upload_video(path, folder_id, number)
+            title, description = build_youtube_text(
+                info, username, video_url
+            )
+
+            state["processed"][key] = video_id
+            state["drive_files"][video_id] = {
+                "file_id": result["id"],
+                "title": title,
+                "description": description,
+            }
+            save_state(state, state_file_id)
+            logging.info("%s: backed up as %03d.mp4", username, number)
+
+        yt_id = upload_to_youtube(path, title, description)
+        state["youtube"][video_id] = yt_id
+        save_state(state, state_file_id)
+        logging.info("%s: posted to YouTube as %s", username, yt_id)
+
+    return "posted"
+
+
+# ==========================================================
+# DAILY RUN
 # ==========================================================
 
 def run_backup():
@@ -415,67 +527,46 @@ def run_backup():
     channels, _ = load_channels()
     state, state_file_id = load_state()
 
-    index = int(state.get("next_channel_index", 0)) % len(channels)
-    username = channels[index]
-    logging.info("Today's account: %s", username)
+    total = len(channels)
+    start = int(state.get("next_channel_index", 0)) % total
+    failures = 0
 
-    # Advance to the next account for the next daily run.
-    next_index = (index + 1) % len(channels)
+    # Check every account, starting after the one used last time,
+    # until one video has been posted.
+    for offset in range(total):
+        index = (start + offset) % total
+        username = channels[index]
+        logging.info("Checking %s (%d of %d)", username, offset + 1, total)
 
-    processed = state["processed"]
-    previous_video_id = processed.get(username.lower())
+        try:
+            result = process_account(username, state, state_file_id)
+        except QuotaReached:
+            logging.error(
+                "YouTube's daily upload limit has been reached. "
+                "Stopping for today."
+            )
+            return
+        except Exception:
+            failures += 1
+            logging.exception(
+                "%s failed. Moving on to the next account.", username
+            )
+            continue
 
-    try:
-        video_id, video_url = get_latest_video(username)
-        logging.info("Newest video ID: %s", video_id)
-
-        if previous_video_id == video_id:
-            logging.info("Newest video already backed up. Skipping.")
-            state["next_channel_index"] = next_index
-            upload_json(STATE_FILE, state, ROOT_FOLDER_ID, state_file_id)
+        if result == "posted":
+            state["next_channel_index"] = (index + 1) % total
+            save_state(state, state_file_id)
+            logging.info("Posted one video. Done for this run.")
             return
 
-        folder_name = username.lstrip("@")
-        folder_id = get_or_create_folder(folder_name, ROOT_FOLDER_ID)
+    logging.info(
+        "No new videos found in any account (%d of %d failed).",
+        failures,
+        total,
+    )
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            video_path, info = download_video(video_url, temp_dir)
-
-            number = next_video_number(folder_id)
-            upload_video(video_path, folder_id, number)
-
-            # Save history as soon as the Drive backup succeeds.
-            processed[username.lower()] = video_id
-            state["next_channel_index"] = next_index
-            upload_json(STATE_FILE, state, ROOT_FOLDER_ID, state_file_id)
-
-            logging.info(
-                "Successfully backed up %s as %03d.mp4", username, number
-            )
-
-            # Then post to YouTube. A failure here does not undo the
-            # Drive backup.
-            try:
-                title, description = build_youtube_text(
-                    info, username, video_url, number
-                )
-                yt_id = upload_to_youtube(video_path, title, description)
-                state["youtube"][video_id] = yt_id
-                upload_json(
-                    STATE_FILE, state, ROOT_FOLDER_ID, state_file_id
-                )
-                logging.info("Posted to YouTube: %s", yt_id)
-            except Exception:
-                logging.exception(
-                    "YouTube upload failed. The Drive backup is safe."
-                )
-
-    except Exception:
-        logging.exception(
-            "Backup failed for %s. The account will be retried.", username
-        )
-        # Do not advance after failure, so the next run retries.
-        raise
+    if failures == total:
+        raise RuntimeError("Every account failed. Check the log above.")
 
 
 if __name__ == "__main__":
