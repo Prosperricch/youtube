@@ -5,8 +5,10 @@ import logging
 import os
 import re
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
+import requests
 import yt_dlp
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -36,19 +38,38 @@ ROOT_FOLDER_ID = os.environ["GOOGLE_DRIVE_FOLDER_ID"]
 # Only list accounts that you own.
 DEFAULT_CHANNELS = {"channels": ["@prosper.ricch"]}
 
-DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
-YT_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
-
 CHANNELS_FILE = "channels.json"
 STATE_FILE = "backup_state.json"
+LOGS_FILE = "logs.json"
 
 YOUTUBE_PRIVACY = "public"  # "public", "unlisted" or "private"
+
+# ---- Pause rules (change these numbers to taste) ----------
+# The script never posts sooner than MIN_GAP_HOURS after your last
+# video, and never waits longer than MAX_GAP_HOURS between videos.
+# In between, Gemini decides whether to post or wait.
+MIN_GAP_HOURS = 20
+MAX_GAP_HOURS = 72  # 3 days
+# Scheduled runs don't start at the exact same minute every day, so the
+# maximum gap is treated as reached this many hours early.
+SCHEDULE_SLACK_HOURS = 3
+
+# How many recent videos to analyse, and how many log entries to keep.
+RECENT_VIDEOS = 15
+MAX_LOG_ENTRIES = 365
+
+# Gemini. Set GEMINI_API_KEY in Render. GEMINI_MODEL is optional; if it
+# isn't set or fails, the models below are tried in order.
+GEMINI_FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 
 DEFAULT_STATE = {
     "next_channel_index": 0,
     "processed": {},    # account -> newest video ID backed up to Drive
     "youtube": {},      # TikTok video ID -> YouTube video ID
     "drive_files": {},  # TikTok video ID -> Drive file + caption info
+    "last_post_at": None,
 }
 
 logging.basicConfig(
@@ -65,18 +86,38 @@ class QuotaReached(Exception):
 
 
 # ==========================================================
+# SMALL HELPERS
+# ==========================================================
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def to_iso(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def from_iso(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+# ==========================================================
 # GOOGLE CONNECTION
 # ==========================================================
 
 def connect_google():
-    """Connect to Drive and YouTube with one refresh token."""
+    """Connect to Drive and YouTube with one refresh token.
+
+    No scopes are requested here on purpose. Google then issues a token
+    with every permission you approved in the OAuth Playground, so adding
+    more permissions later never breaks the login.
+    """
     credentials = Credentials(
         token=None,
         refresh_token=REFRESH_TOKEN,
         token_uri="https://oauth2.googleapis.com/token",
         client_id=CLIENT_ID,
         client_secret=CLIENT_SECRET,
-        scopes=[DRIVE_SCOPE, YT_SCOPE],
     )
     credentials.refresh(Request())
 
@@ -243,6 +284,7 @@ def load_state():
     state.setdefault("processed", {})
     state.setdefault("youtube", {})
     state.setdefault("drive_files", {})
+    state.setdefault("last_post_at", None)
     return state, file_id
 
 
@@ -436,6 +478,301 @@ def build_youtube_text(info, username, video_url):
 
 
 # ==========================================================
+# YOUTUBE PERFORMANCE
+# ==========================================================
+
+def get_recent_uploads(limit=RECENT_VIDEOS):
+    """Return your most recent uploads with their view/like/comment counts."""
+    channel = youtube.channels().list(
+        part="contentDetails", mine=True
+    ).execute()
+    items = channel.get("items", [])
+    if not items:
+        return []
+
+    uploads_id = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+
+    playlist = youtube.playlistItems().list(
+        part="contentDetails", playlistId=uploads_id, maxResults=limit
+    ).execute()
+    video_ids = [
+        item["contentDetails"]["videoId"] for item in playlist.get("items", [])
+    ]
+    if not video_ids:
+        return []
+
+    details = youtube.videos().list(
+        part="snippet,statistics,status", id=",".join(video_ids)
+    ).execute()
+
+    moment = now_utc()
+    videos = []
+    for item in details.get("items", []):
+        published = from_iso(item["snippet"]["publishedAt"])
+        age_days = max((moment - published).total_seconds() / 86400, 0.04)
+        stats = item.get("statistics", {})
+        views = int(stats.get("viewCount", 0))
+
+        videos.append({
+            "video_id": item["id"],
+            "title": item["snippet"].get("title", "")[:80],
+            "published_at": to_iso(published),
+            "age_days": round(age_days, 2),
+            "privacy": item.get("status", {}).get("privacyStatus", ""),
+            "views": views,
+            "likes": int(stats.get("likeCount", 0)),
+            "comments": int(stats.get("commentCount", 0)),
+            "views_per_day": round(views / age_days, 1),
+        })
+
+    videos.sort(key=lambda v: v["published_at"], reverse=True)
+    return videos
+
+
+def last_post_time(videos, state):
+    """When the most recent video went up (from YouTube or our own record)."""
+    candidates = []
+
+    if videos:
+        candidates.append(from_iso(videos[0]["published_at"]))
+
+    if state.get("last_post_at"):
+        candidates.append(from_iso(state["last_post_at"]))
+
+    return max(candidates) if candidates else None
+
+
+# ==========================================================
+# GEMINI
+# ==========================================================
+
+def parse_json_text(text):
+    """Turn Gemini's reply into a Python object, tolerating code fences."""
+    text = text.strip()
+    text = re.sub(r"^```(?:json)?", "", text).strip()
+    text = re.sub(r"```$", "", text).strip()
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end == -1:
+            raise
+        return json.loads(text[start:end + 1])
+
+
+def ask_gemini(prompt):
+    """Send a prompt to Gemini and return its JSON answer."""
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not set in Render")
+
+    models = []
+    for model in [os.environ.get("GEMINI_MODEL")] + GEMINI_FALLBACK_MODELS:
+        if model and model not in models:
+            models.append(model)
+
+    last_error = None
+    for model in models:
+        try:
+            response = requests.post(
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent",
+                headers={
+                    "x-goog-api-key": api_key,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {
+                        "temperature": 0.3,
+                        "responseMimeType": "application/json",
+                    },
+                },
+                timeout=60,
+            )
+            if response.status_code != 200:
+                raise RuntimeError(
+                    f"HTTP {response.status_code}: {response.text[:200]}"
+                )
+
+            parts = response.json()["candidates"][0]["content"]["parts"]
+            text = "".join(
+                part.get("text", "") for part in parts if not part.get("thought")
+            )
+            return parse_json_text(text)
+        except Exception as e:
+            last_error = e
+            logging.warning("Gemini model %s failed: %s", model, e)
+
+    raise RuntimeError(f"Every Gemini model failed. Last error: {last_error}")
+
+
+def analyze_with_gemini(videos, hours_since_last_post):
+    """Ask Gemini how the channel is doing and whether to post today."""
+    data = {
+        "hours_since_last_post": (
+            None if hours_since_last_post is None
+            else round(hours_since_last_post, 1)
+        ),
+        "minimum_gap_hours": MIN_GAP_HOURS,
+        "maximum_gap_hours": MAX_GAP_HOURS,
+        "recent_videos_newest_first": videos,
+    }
+
+    prompt = (
+        "You are advising the owner of a small YouTube channel that "
+        "reposts short vertical videos from TikTok. The owner has noticed "
+        "that posting every single day may not give each video enough time "
+        "to be shown to viewers, and that leaving gaps sometimes helps.\n\n"
+        "Guidelines:\n"
+        "- Judge videos by views_per_day, not total views, because newer "
+        "videos have had less time.\n"
+        "- Ignore videos whose privacy is not 'public'.\n"
+        "- Only answer 'wait' if the most recent public video still looks "
+        "like it is gaining momentum, so a new post might compete with it. "
+        "Otherwise answer 'post'.\n"
+        "- The sample is small, so be modest about patterns.\n\n"
+        "Data:\n" + json.dumps(data, indent=2) + "\n\n"
+        "Reply with ONLY a JSON object in exactly this shape:\n"
+        '{"decision": "post" or "wait", '
+        '"reason": "one or two sentences", '
+        '"top_performers": [{"video_id": "...", "title": "...", '
+        '"why": "..."}], '
+        '"recommendations": ["short, practical suggestion", "..."]}'
+    )
+
+    result = ask_gemini(prompt)
+
+    decision = str(result.get("decision", "")).strip().lower()
+    if decision not in ("post", "wait"):
+        raise RuntimeError(f"Gemini gave an unusable decision: {decision!r}")
+
+    return {
+        "decision": decision,
+        "reason": str(result.get("reason", ""))[:500],
+        "top_performers": result.get("top_performers", [])[:5],
+        "recommendations": result.get("recommendations", [])[:6],
+    }
+
+
+# ==========================================================
+# DECIDE WHETHER TO POST TODAY
+# ==========================================================
+
+def decide_whether_to_post(state, entry):
+    """Return "post" or "wait", and fill in today's log entry."""
+    videos = None
+    analysis = None
+
+    # 1. Read your recent video performance.
+    try:
+        videos = get_recent_uploads()
+        entry["videos"] = videos
+        best = sorted(videos, key=lambda v: v["views_per_day"], reverse=True)
+        entry["top_by_views_per_day"] = [
+            {
+                "video_id": v["video_id"],
+                "title": v["title"],
+                "views_per_day": v["views_per_day"],
+                "views": v["views"],
+            }
+            for v in best[:3]
+        ]
+    except Exception as e:
+        logging.exception("Could not read YouTube performance.")
+        entry["errors"].append(f"YouTube stats: {e}")
+
+    # 2. Work out how long it has been since the last post.
+    last_post = last_post_time(videos, state)
+    hours = None
+    if last_post is not None:
+        hours = (now_utc() - last_post).total_seconds() / 3600
+    entry["hours_since_last_post"] = None if hours is None else round(hours, 1)
+
+    # 3. Ask Gemini for analysis (only possible if we have video data).
+    if videos:
+        try:
+            analysis = analyze_with_gemini(videos, hours)
+            entry["ai_top_performers"] = analysis["top_performers"]
+            entry["recommendations"] = analysis["recommendations"]
+            entry["ai_decision"] = analysis["decision"]
+            entry["ai_reason"] = analysis["reason"]
+        except Exception as e:
+            logging.exception("Gemini analysis failed.")
+            entry["errors"].append(f"Gemini: {e}")
+
+    # 4. Apply the rules.
+    if hours is None:
+        decision, source, reason = (
+            "post", "rule",
+            "No previous post found, so posting.",
+        )
+    elif hours < MIN_GAP_HOURS:
+        decision, source, reason = (
+            "wait", "rule",
+            f"Only {hours:.1f}h since the last post "
+            f"(minimum is {MIN_GAP_HOURS}h).",
+        )
+    elif hours >= MAX_GAP_HOURS - SCHEDULE_SLACK_HOURS:
+        decision, source, reason = (
+            "post", "rule",
+            f"{hours:.1f}h since the last post, so the "
+            f"{MAX_GAP_HOURS}h maximum gap has been reached.",
+        )
+    elif analysis is None:
+        decision, source, reason = (
+            "post", "fallback",
+            "Gemini was unavailable, so posting as normal.",
+        )
+    else:
+        decision, source, reason = (
+            analysis["decision"], "ai", analysis["reason"],
+        )
+
+    entry["decision"] = decision
+    entry["decision_source"] = source
+    entry["reason"] = reason
+    logging.info("Decision: %s (%s) - %s", decision, source, reason)
+    return decision
+
+
+# ==========================================================
+# LOGS
+# ==========================================================
+
+def new_log_entry():
+    return {
+        "run_at": to_iso(now_utc()),
+        "decision": None,
+        "decision_source": None,
+        "reason": None,
+        "hours_since_last_post": None,
+        "ai_decision": None,
+        "ai_reason": None,
+        "top_by_views_per_day": [],
+        "ai_top_performers": [],
+        "recommendations": [],
+        "videos": [],
+        "outcome": None,
+        "posted": False,
+        "errors": [],
+    }
+
+
+def save_log_entry(entry):
+    """Add this run to logs.json. A failure here never stops posting."""
+    try:
+        data, file_id = load_or_create_json(LOGS_FILE, {"entries": []})
+        entries = data.setdefault("entries", [])
+        entries.append(entry)
+        data["entries"] = entries[-MAX_LOG_ENTRIES:]
+        upload_json(LOGS_FILE, data, ROOT_FOLDER_ID, file_id)
+    except Exception:
+        logging.exception("Could not save logs.json (posting is not affected).")
+
+
+# ==========================================================
 # PROCESS ONE ACCOUNT
 # ==========================================================
 
@@ -506,23 +843,15 @@ def process_account(username, state, state_file_id):
     return "posted"
 
 
-# ==========================================================
-# DAILY RUN
-# ==========================================================
+def crawl_and_post(channels, state, state_file_id):
+    """Check accounts in turn until one video is posted.
 
-def run_backup():
-    global drive, youtube
-    drive, youtube = connect_google()
-
-    channels, _ = load_channels()
-    state, state_file_id = load_state()
-
+    Returns "posted", "nothing_new", "quota" or "all_failed".
+    """
     total = len(channels)
     start = int(state.get("next_channel_index", 0)) % total
     failures = 0
 
-    # Check every account, starting after the one used last time,
-    # until one video has been posted.
     for offset in range(total):
         index = (start + offset) % total
         username = channels[index]
@@ -535,7 +864,7 @@ def run_backup():
                 "YouTube's daily upload limit has been reached. "
                 "Stopping for today."
             )
-            return
+            return "quota"
         except Exception:
             failures += 1
             logging.exception(
@@ -547,15 +876,62 @@ def run_backup():
             state["next_channel_index"] = (index + 1) % total
             save_state(state, state_file_id)
             logging.info("Posted one video. Done for this run.")
-            return
+            return "posted"
 
     logging.info(
         "No new videos found in any account (%d of %d failed).",
         failures,
         total,
     )
+    return "all_failed" if failures == total else "nothing_new"
 
-    if failures == total:
+
+# ==========================================================
+# DAILY RUN
+# ==========================================================
+
+def run_backup():
+    global drive, youtube
+    drive, youtube = connect_google()
+
+    channels, _ = load_channels()
+    state, state_file_id = load_state()
+
+    entry = new_log_entry()
+
+    try:
+        decision = decide_whether_to_post(state, entry)
+    except Exception as e:
+        # Anything unexpected must never stop your uploads.
+        logging.exception("Decision step failed. Posting as normal.")
+        entry["errors"].append(f"Decision step: {e}")
+        entry["decision"] = "post"
+        entry["decision_source"] = "fallback"
+        entry["reason"] = "Decision step failed, so posting as normal."
+        decision = "post"
+
+    if decision == "wait":
+        entry["outcome"] = "paused"
+        entry["posted"] = False
+        save_log_entry(entry)
+        logging.info("Paused today. Nothing was posted.")
+        return
+
+    status = crawl_and_post(channels, state, state_file_id)
+
+    entry["outcome"] = status
+    entry["posted"] = status == "posted"
+
+    if status == "posted":
+        state["last_post_at"] = to_iso(now_utc())
+        try:
+            save_state(state, state_file_id)
+        except Exception:
+            logging.exception("Could not save last_post_at.")
+
+    save_log_entry(entry)
+
+    if status == "all_failed":
         raise RuntimeError("Every account failed. Check the log above.")
 
 
