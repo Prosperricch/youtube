@@ -60,7 +60,11 @@ MAX_LOG_ENTRIES = 365
 
 # Gemini. Set GEMINI_API_KEY in Render. GEMINI_MODEL is optional; if it
 # isn't set or fails, the models below are tried in order.
-GEMINI_FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+GEMINI_FALLBACK_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-flash-latest",  # always points at the current flash model
+    "gemini-3.5-flash",
+]
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 
