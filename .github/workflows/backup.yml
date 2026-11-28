@@ -2,14 +2,23 @@ name: daily-backup
 
 on:
   schedule:
-    - cron: "30 4 * * *"   # 00:15 UTC = 1:15 AM Lagos
+    - cron: "17 0 * * *"   # starts ~1:17 AM Lagos, then waits
   workflow_dispatch:
 
 jobs:
   trigger:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 350
     steps:
+      - name: Wait until 05:30 UTC (6:30 AM Lagos)
+        if: github.event_name == 'schedule'
+        run: |
+          target=$(date -u -d "today 05:30" +%s)
+          now=$(date -u +%s)
+          if [ "$now" -lt "$target" ]; then
+            sleep $((target - now))
+          fi
+
       - name: Wake Render
         run: >
           curl -s -o /dev/null --retry 8 --retry-delay 15
